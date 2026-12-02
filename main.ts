@@ -20,6 +20,9 @@
 // empty) when every line has more than 24 placements. A puzzle that
 // exhausts its work share is answered with its best partial grid, so every
 // instance is always answered in format.
+//
+// The dynamic-programming tables and line buffers are reused across calls
+// (module-level scratch), so a search node costs work, not allocation.
 
 import fs from "node:fs";
 import path from "node:path";
@@ -31,10 +34,24 @@ const FILLED = 1;
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR || "/input";
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR || "/output";
 const IDS = ["i001", "i002", "i003", "i004", "i005", "i006", "i007", "i008", "i009", "i010"];
-const TOTAL_BUDGET = 1000000;
-const MIN_SHARE = 50000;
+const TOTAL_BUDGET = 600000;
+const MIN_SHARE = 60000;
 const MAX_LINE_PLACEMENTS = 24;
 const ABORT = {};
+
+// Scratch buffers, reused by every line solve. Sized far above the
+// competition's 70-a-side maximum; a line past this size is left alone.
+const MAXD = 512;
+const FBUF = new Uint8Array((MAXD + 1) * (MAXD + 1));
+const BBUF = new Uint8Array((MAXD + 1) * (MAXD + 1));
+const EMPTY_PREF = new Int32Array(MAXD + 1);
+const DIFF = new Int32Array(MAXD + 1);
+const CANFILL = new Uint8Array(MAXD + 1);
+const LINE = new Int8Array(MAXD);
+const CUR_STARTS = new Int16Array(MAXD);
+// Flat storage for up to 25 placements of one line (25 x 70 starts).
+const PLBUF = new Int16Array((MAX_LINE_PLACEMENTS + 1) * MAXD);
+const BESTBUF = new Int16Array((MAX_LINE_PLACEMENTS + 1) * MAXD);
 
 // Parse one puzzle.txt: line 1 is "W H", then H row clue lines, then W column
 // clue lines. A clue line holds space-separated block lengths; an empty line
@@ -56,81 +73,84 @@ function parsePuzzle(text) {
   return { w, h, rows, cols };
 }
 
-// Solve one line in place. Returns { changed, contradiction }.
-function solveLine(cells, clues) {
-  const n = cells.length;
+// Solve one line in place (first n entries of cells). Returns
+// { changed, contradiction }.
+function solveLine(cells, n, clues) {
   const k = clues.length;
+  if (n > MAXD || k > MAXD) return { changed: false, contradiction: false };
+  const stride = k + 1;
 
   // Prefix counts of known-empty cells, so "no empty cell in [s, e)" is O(1).
-  const emptyPref = new Array(n + 1).fill(0);
-  for (let i = 0; i < n; i++) emptyPref[i + 1] = emptyPref[i] + (cells[i] === EMPTY ? 1 : 0);
-  const blockFree = (s, e) => emptyPref[e] - emptyPref[s] === 0;
+  EMPTY_PREF[0] = 0;
+  for (let i = 0; i < n; i++) EMPTY_PREF[i + 1] = EMPTY_PREF[i] + (cells[i] === EMPTY ? 1 : 0);
+  const blockFree = (s, e) => EMPTY_PREF[e] - EMPTY_PREF[s] === 0;
 
   // Forward pass: F[p][j] is true when the first j blocks fit inside the
   // first p cells while covering every known-filled cell among them.
-  const F = [];
-  for (let p = 0; p <= n; p++) F.push(new Array(k + 1).fill(false));
-  F[0][0] = true;
-  for (let p = 1; p <= n; p++) F[p][0] = F[p - 1][0] && cells[p - 1] !== FILLED;
+  FBUF.fill(0, 0, (n + 1) * stride);
+  FBUF[0] = 1;
+  for (let p = 1; p <= n; p++) {
+    FBUF[p * stride] = FBUF[(p - 1) * stride] && cells[p - 1] !== FILLED ? 1 : 0;
+  }
   for (let j = 1; j <= k; j++) {
     const L = clues[j - 1];
     for (let p = 1; p <= n; p++) {
-      let ok = F[p - 1][j] && cells[p - 1] !== FILLED;
+      let ok = FBUF[(p - 1) * stride + j] && cells[p - 1] !== FILLED ? 1 : 0;
       if (!ok) {
         const s = p - L;
         if (s >= 0 && blockFree(s, p)) {
-          if (s === 0) ok = F[0][j - 1];
-          else if (cells[s - 1] !== FILLED) ok = F[s - 1][j - 1];
+          if (s === 0) ok = FBUF[j - 1];
+          else if (cells[s - 1] !== FILLED) ok = FBUF[(s - 1) * stride + j - 1];
         }
       }
-      F[p][j] = ok;
+      FBUF[p * stride + j] = ok;
     }
   }
-  if (!F[n][k]) return { changed: false, contradiction: true };
+  if (!FBUF[n * stride + k]) return { changed: false, contradiction: true };
 
   // Backward pass: B[p][j] is true when blocks j..k-1 fit inside cells
   // [p, n) while covering every known-filled cell among them.
-  const B = [];
-  for (let p = 0; p <= n; p++) B.push(new Array(k + 1).fill(false));
-  B[n][k] = true;
-  for (let p = n - 1; p >= 0; p--) B[p][k] = B[p + 1][k] && cells[p] !== FILLED;
+  BBUF.fill(0, 0, (n + 1) * stride);
+  BBUF[n * stride + k] = 1;
+  for (let p = n - 1; p >= 0; p--) {
+    BBUF[p * stride + k] = BBUF[(p + 1) * stride + k] && cells[p] !== FILLED ? 1 : 0;
+  }
   for (let j = k - 1; j >= 0; j--) {
     const L = clues[j];
     for (let p = n - 1; p >= 0; p--) {
-      let ok = B[p + 1][j] && cells[p] !== FILLED;
+      let ok = BBUF[(p + 1) * stride + j] && cells[p] !== FILLED ? 1 : 0;
       if (!ok) {
         const e = p + L;
         if (e <= n && blockFree(p, e)) {
-          if (e === n) ok = B[n][j + 1];
-          else if (cells[e] !== FILLED) ok = B[e + 1][j + 1];
+          if (e === n) ok = BBUF[n * stride + j + 1];
+          else if (cells[e] !== FILLED) ok = BBUF[(e + 1) * stride + j + 1];
         }
       }
-      B[p][j] = ok;
+      BBUF[p * stride + j] = ok;
     }
   }
 
   // A cell can be filled when some block covering it has a consistent
   // prefix before it and suffix after it. Mark all such cells at once
   // with a difference array over block starts.
-  const diff = new Array(n + 1).fill(0);
+  DIFF.fill(0, 0, n + 1);
   for (let j = 0; j < k; j++) {
     const L = clues[j];
     for (let s = 0; s + L <= n; s++) {
       if (!blockFree(s, s + L)) continue;
       const e = s + L;
-      const pre = s === 0 ? F[0][j] : cells[s - 1] !== FILLED && F[s - 1][j];
+      const pre = s === 0 ? FBUF[j] : cells[s - 1] !== FILLED && FBUF[(s - 1) * stride + j];
       if (!pre) continue;
-      const post = e === n ? B[n][j + 1] : cells[e] !== FILLED && B[e + 1][j + 1];
+      const post = e === n ? BBUF[n * stride + j + 1] : cells[e] !== FILLED && BBUF[(e + 1) * stride + j + 1];
       if (!post) continue;
-      diff[s] += 1;
-      diff[e] -= 1;
+      DIFF[s] += 1;
+      DIFF[e] -= 1;
     }
   }
-  const canFill = new Array(n).fill(false);
   let run = 0;
   for (let i = 0; i < n; i++) {
-    run += diff[i];
-    canFill[i] = run > 0;
+    run += DIFF[i];
+    CANFILL[i] = run > 0 ? 1 : 0;
   }
 
   let changed = false;
@@ -140,16 +160,16 @@ function solveLine(cells, clues) {
     // rest after it, with the cell itself empty.
     let canEmpty = false;
     for (let j = 0; j <= k; j++) {
-      if (F[i][j] && B[i + 1][j]) {
+      if (FBUF[i * stride + j] && BBUF[(i + 1) * stride + j]) {
         canEmpty = true;
         break;
       }
     }
-    if (!canFill[i] && !canEmpty) return { changed, contradiction: true };
-    if (canFill[i] && !canEmpty) {
+    if (!CANFILL[i] && !canEmpty) return { changed, contradiction: true };
+    if (CANFILL[i] && !canEmpty) {
       cells[i] = FILLED;
       changed = true;
-    } else if (canEmpty && !canFill[i]) {
+    } else if (canEmpty && !CANFILL[i]) {
       cells[i] = EMPTY;
       changed = true;
     }
@@ -157,21 +177,21 @@ function solveLine(cells, clues) {
   return { changed, contradiction: false };
 }
 
-// List every placement of a line's blocks that is consistent with the known
-// cells, as arrays of block start positions. Stops early once more than
-// `cap` placements have been found.
-function enumeratePlacements(cells, clues, cap) {
-  const n = cells.length;
+// Count the placements of a line's blocks that are consistent with the
+// known cells, writing their block starts flat into outBuf (count * k
+// entries). Stops early once more than `cap` placements have been found,
+// and returns the count found (cap + 1 at most when capped).
+function enumeratePlacements(cells, n, clues, cap, outBuf) {
   const k = clues.length;
-  const out = [];
-  const starts = new Array(k).fill(0);
+  let count = 0;
   const sufLen = new Array(k + 1).fill(0);
   for (let j = k - 1; j >= 0; j--) sufLen[j] = sufLen[j + 1] + clues[j];
   const rec = (j, pos) => {
-    if (out.length > cap) return;
+    if (count > cap) return;
     if (j === k) {
       for (let i = pos; i < n; i++) if (cells[i] === FILLED) return;
-      out.push(starts.slice());
+      for (let t = 0; t < k; t++) outBuf[count * k + t] = CUR_STARTS[t];
+      count += 1;
       return;
     }
     const L = clues[j];
@@ -195,20 +215,22 @@ function enumeratePlacements(cells, clues, cap) {
       if (!blkOk) continue;
       const after = s + L;
       if (after < n && cells[after] === FILLED) continue;
-      starts[j] = s;
+      CUR_STARTS[j] = s;
       rec(j + 1, after + 1);
-      if (out.length > cap) return;
+      if (count > cap) return;
     }
   };
   rec(0, 0);
-  return out;
+  return count;
 }
 
 // Write one placement into a line: block cells filled, everything else empty.
-function applyPlacement(cells, clues, starts) {
-  for (let i = 0; i < cells.length; i++) cells[i] = EMPTY;
+// The placement's starts are the k entries at flat[startOff..].
+function applyPlacement(cells, n, clues, flat, startOff) {
+  for (let i = 0; i < n; i++) cells[i] = EMPTY;
   for (let j = 0; j < clues.length; j++) {
-    for (let c = starts[j]; c < starts[j] + clues[j]; c++) cells[c] = FILLED;
+    const s = flat[startOff + j];
+    for (let c = s; c < s + clues[j]; c++) cells[c] = FILLED;
   }
 }
 
@@ -221,9 +243,9 @@ function propagate(grid, puzzle, counter) {
   while (changed) {
     changed = false;
     for (let r = 0; r < h; r++) {
-      const line = new Array(w);
+      const line = LINE.subarray(0, w);
       for (let c = 0; c < w; c++) line[c] = grid[r * w + c];
-      const res = solveLine(line, rows[r]);
+      const res = solveLine(line, w, rows[r]);
       counter.steps += 1;
       if (counter.steps > counter.limit) return -2;
       if (res.contradiction) return -1;
@@ -233,9 +255,9 @@ function propagate(grid, puzzle, counter) {
       }
     }
     for (let c = 0; c < w; c++) {
-      const line = new Array(h);
+      const line = LINE.subarray(0, h);
       for (let r = 0; r < h; r++) line[r] = grid[r * w + c];
-      const res = solveLine(line, cols[c]);
+      const res = solveLine(line, h, cols[c]);
       counter.steps += 1;
       if (counter.steps > counter.limit) return -2;
       if (res.contradiction) return -1;
@@ -260,42 +282,53 @@ function search(grid, puzzle, counter) {
   const { w, h, rows, cols } = puzzle;
 
   // Branch on the line with the fewest consistent placements (2 to 24).
-  let best = null;
-  const scanLine = (line, clues, isRow, index) => {
-    if (best !== null && best.placements.length === 2) return;
-    const placements = enumeratePlacements(line, clues, MAX_LINE_PLACEMENTS);
+  // The best line's placements are kept in BESTBUF; PLBUF is reused per line.
+  let bestCount = 0;
+  let bestK = 0;
+  let bestIsRow = false;
+  let bestIndex = -1;
+  const scanLine = (line, n, clues, isRow, index) => {
+    if (bestCount === 2) return;
+    const k = clues.length;
+    const count = enumeratePlacements(line, n, clues, MAX_LINE_PLACEMENTS, PLBUF);
     counter.steps += 1;
-    if (placements.length === 0) return;
-    if (placements.length < 2 || placements.length > MAX_LINE_PLACEMENTS) return;
-    if (best === null || placements.length < best.placements.length) {
-      best = { placements, isRow, index };
+    if (count < 2 || count > MAX_LINE_PLACEMENTS) return;
+    if (bestCount === 0 || count < bestCount) {
+      for (let t = 0; t < count * k; t++) BESTBUF[t] = PLBUF[t];
+      bestCount = count;
+      bestK = k;
+      bestIsRow = isRow;
+      bestIndex = index;
     }
   };
   for (let r = 0; r < h; r++) {
-    const line = new Array(w);
+    const line = LINE.subarray(0, w);
     for (let c = 0; c < w; c++) line[c] = grid[r * w + c];
-    scanLine(line, rows[r], true, r);
+    scanLine(line, w, rows[r], true, r);
     if (counter.steps > counter.limit) return ABORT;
   }
   for (let c = 0; c < w; c++) {
-    const line = new Array(h);
+    const line = LINE.subarray(0, h);
     for (let r = 0; r < h; r++) line[r] = grid[r * w + c];
-    scanLine(line, cols[c], false, c);
+    scanLine(line, h, cols[c], false, c);
     if (counter.steps > counter.limit) return ABORT;
   }
-  if (best !== null) {
-    for (const starts of best.placements) {
+  if (bestCount > 0) {
+    const clues = bestIsRow ? rows[bestIndex] : cols[bestIndex];
+    // Copy the placements out: the recursive search below reuses BESTBUF.
+    const placements = Array.from(BESTBUF.subarray(0, bestCount * bestK));
+    for (let p = 0; p < bestCount; p++) {
       const next = grid.slice();
-      if (best.isRow) {
-        const line = new Array(w);
-        for (let c = 0; c < w; c++) line[c] = next[best.index * w + c];
-        applyPlacement(line, rows[best.index], starts);
-        for (let c = 0; c < w; c++) next[best.index * w + c] = line[c];
+      if (bestIsRow) {
+        const line = LINE.subarray(0, w);
+        for (let c = 0; c < w; c++) line[c] = next[bestIndex * w + c];
+        applyPlacement(line, w, clues, placements, p * bestK);
+        for (let c = 0; c < w; c++) next[bestIndex * w + c] = line[c];
       } else {
-        const line = new Array(h);
-        for (let r = 0; r < h; r++) line[r] = next[r * w + best.index];
-        applyPlacement(line, cols[best.index], starts);
-        for (let r = 0; r < h; r++) next[r * w + best.index] = line[r];
+        const line = LINE.subarray(0, h);
+        for (let r = 0; r < h; r++) line[r] = next[r * w + bestIndex];
+        applyPlacement(line, h, clues, placements, p * bestK);
+        for (let r = 0; r < h; r++) next[r * w + bestIndex] = line[r];
       }
       const found = search(next, puzzle, counter);
       if (found === ABORT) return ABORT;
@@ -342,7 +375,7 @@ function search(grid, puzzle, counter) {
 }
 
 function solvePuzzle(puzzle, budget) {
-  const grid = new Array(puzzle.w * puzzle.h).fill(UNKNOWN);
+  const grid = new Int8Array(puzzle.w * puzzle.h).fill(UNKNOWN);
   const counter = { steps: 0, limit: budget };
   const found = search(grid, puzzle, counter);
   if (found !== null && found !== ABORT) return found;
